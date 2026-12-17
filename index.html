@@ -808,6 +808,540 @@
   };
 
   /* =========================================================
+     GAME STORAGE (Renamed to avoid native StorageManager conflict)
+  ========================================================= */
+  class GameStorage {
+    constructor() {
+      this.key = 'star_strike_save_v1';
+      this.data = this.defaultData();
+      this.load();
+    }
+    defaultData() {
+      return {
+        credits: 0,
+        unlockedStage: 1,
+        unlockedLevel: 1,
+        stars: {},
+        ships: ['vanguard'],
+        selectedShip: 'vanguard',
+        upgrades: { firepower: 0, shieldCap: 0, speed: 0, drone: 0, bombs: 0, magnet: 0 },
+        achievements: [],
+        highScores: { campaign: 0, endless: 0, bossrush: 0, time: 0 },
+        stats: { kills: 0, bossesDefeated: 0, totalCredits: 0 },
+        settings: { sfx: true, music: true },
+        activeRun: null
+      };
+    }
+    load() {
+      try {
+        const raw = localStorage.getItem(this.key);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          const def = this.defaultData();
+          this.data = {
+            ...def,
+            ...parsed,
+            upgrades: { ...def.upgrades, ...(parsed.upgrades || {}) },
+            highScores: { ...def.highScores, ...(parsed.highScores || {}) },
+            stats: { ...def.stats, ...(parsed.stats || {}) },
+            settings: { ...def.settings, ...(parsed.settings || {}) }
+          };
+        }
+      } catch (e) {
+        this.data = this.defaultData();
+      }
+    }
+    save() {
+      try {
+        localStorage.setItem(this.key, JSON.stringify(this.data));
+      } catch (e) { /* ignore quota errors */ }
+    }
+    reset() {
+      this.data = this.defaultData();
+      this.save();
+    }
+    isLevelUnlocked(stage, level) {
+      if (stage < this.data.unlockedStage) return true;
+      if (stage === this.data.unlockedStage && level <= this.data.unlockedLevel) return true;
+      return false;
+    }
+    unlockNext(stage, level) {
+      let ns = stage, nl = level + 1;
+      if (nl > LEVELS_PER_STAGE) {
+        nl = 1;
+        ns = Math.min(TOTAL_STAGES, ns + 1);
+      }
+      if (ns > this.data.unlockedStage || (ns === this.data.unlockedStage && nl > this.data.unlockedLevel)) {
+        this.data.unlockedStage = ns;
+        this.data.unlockedLevel = nl;
+      }
+    }
+  }
+
+  /* =========================================================
+     AUDIO ENGINE (Procedural Web Audio SFX & Music)
+  ========================================================= */
+  class AudioEngine {
+    constructor(storage) {
+      this.storage = storage;
+      this.ctx = null;
+      this.musicTimer = null;
+      this.step = 0;
+    }
+    unlock() {
+      try {
+        if (!this.ctx) {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if (AC) this.ctx = new AC();
+        }
+        if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume();
+      } catch (e) {}
+    }
+    beep(freq, dur, type = 'sine', vol = 0.08, slide = 0) {
+      if (!this.storage.data.settings.sfx || !this.ctx) return;
+      try {
+        const now = this.ctx.currentTime;
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = type;
+        osc.frequency.setValueAtTime(freq, now);
+        if (slide) osc.frequency.exponentialRampToValueAtTime(Math.max(30, freq + slide), now + dur);
+        gain.gain.setValueAtTime(vol, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+        osc.connect(gain);
+        gain.connect(this.ctx.destination);
+        osc.start(now);
+        osc.stop(now + dur);
+      } catch (e) {}
+    }
+    shoot(kind = 'single') {
+      if (kind === 'laser') this.beep(920, 0.09, 'sawtooth', 0.04, -360);
+      else this.beep(580, 0.06, 'triangle', 0.035, -220);
+    }
+    explosion(big = false) {
+      this.beep(big ? 110 : 180, big ? 0.45 : 0.16, 'sawtooth', big ? 0.12 : 0.06, -90);
+    }
+    powerup() {
+      this.beep(520, 0.08, 'sine', 0.08, 220);
+      setTimeout(() => this.beep(780, 0.12, 'sine', 0.08, 280), 65);
+    }
+    coin() { this.beep(980, 0.06, 'sine', 0.05, 320); }
+    bomb() { this.beep(120, 0.55, 'square', 0.12, -80); }
+    gameOver() {
+      this.beep(320, 0.2, 'sawtooth', 0.08, -120);
+      setTimeout(() => this.beep(200, 0.35, 'sawtooth', 0.08, -110), 180);
+    }
+    startMusic(isBoss = false) {
+      this.stopMusic();
+      const notes = isBoss ? [110, 110, 147, 131, 110, 165, 147, 123] : [131, 165, 196, 165, 147, 175, 220, 175];
+      this.musicTimer = setInterval(() => {
+        if (!this.storage.data.settings.music || !this.ctx || this.ctx.state !== 'running') return;
+        const f = notes[this.step % notes.length];
+        this.step++;
+        try {
+          const now = this.ctx.currentTime;
+          const osc = this.ctx.createOscillator();
+          const gain = this.ctx.createGain();
+          osc.type = isBoss ? 'sawtooth' : 'triangle';
+          osc.frequency.setValueAtTime(f, now);
+          gain.gain.setValueAtTime(0.018, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+          osc.connect(gain);
+          gain.connect(this.ctx.destination);
+          osc.start(now);
+          osc.stop(now + 0.18);
+        } catch (e) {}
+      }, isBoss ? 190 : 240);
+    }
+    stopMusic() {
+      if (this.musicTimer) {
+        clearInterval(this.musicTimer);
+        this.musicTimer = null;
+      }
+    }
+  }
+
+  /* =========================================================
+     STARFIELD & PARTICLES
+  ========================================================= */
+  class Starfield {
+    constructor(w, h) {
+      this.w = w; this.h = h;
+      this.stars = [];
+      for (let i = 0; i < 90; i++) {
+        this.stars.push({
+          x: Math.random() * w,
+          y: Math.random() * h,
+          r: Math.random() * 1.8 + 0.5,
+          spd: Math.random() * 90 + 30,
+          alpha: Math.random() * 0.7 + 0.3
+        });
+      }
+    }
+    resize(w, h) {
+      this.w = w; this.h = h;
+    }
+    update(dt, mult = 1) {
+      for (const s of this.stars) {
+        s.y += s.spd * mult * dt;
+        if (s.y > this.h + 4) {
+          s.y = -4;
+          s.x = Math.random() * this.w;
+        }
+      }
+    }
+    draw(ctx) {
+      const grad = ctx.createRadialGradient(this.w * 0.5, this.h * 0.25, 20, this.w * 0.5, this.h * 0.5, Math.max(this.w, this.h));
+      grad.addColorStop(0, 'rgba(30, 41, 102, 0.35)');
+      grad.addColorStop(0.55, 'rgba(15, 23, 52, 0.18)');
+      grad.addColorStop(1, 'rgba(2, 4, 12, 0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, this.w, this.h);
+
+      for (const s of this.stars) {
+        ctx.fillStyle = `rgba(226, 232, 240, ${s.alpha})`;
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  class Particle {
+    constructor(x, y, vx, vy, color, size, life) {
+      this.x = x; this.y = y; this.vx = vx; this.vy = vy;
+      this.color = color; this.size = size; this.life = life; this.maxLife = life;
+    }
+    update(dt) {
+      this.x += this.vx * dt;
+      this.y += this.vy * dt;
+      this.life -= dt;
+    }
+    draw(ctx) {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, this.life / this.maxLife);
+      ctx.fillStyle = this.color;
+      ctx.beginPath();
+      ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  /* =========================================================
+     BULLET
+  ========================================================= */
+  class Bullet {
+    constructor(x, y, vx, vy, dmg, color, owner = 'player', kind = 'bolt') {
+      this.x = x; this.y = y; this.vx = vx; this.vy = vy;
+      this.dmg = dmg; this.color = color; this.owner = owner; this.kind = kind;
+      this.radius = kind === 'fireball' ? 7 : kind === 'laser' ? 5 : 4;
+      this.dead = false;
+    }
+    update(dt, game) {
+      if (this.kind === 'missile' && this.owner === 'player') {
+        let target = game.boss && !game.boss.dead ? game.boss : null;
+        let bestDist = target ? Math.hypot(target.x - this.x, target.y - this.y) : Infinity;
+        for (const e of game.enemies) {
+          if (e.dead) continue;
+          const d = Math.hypot(e.x - this.x, e.y - this.y);
+          if (d < bestDist) { bestDist = d; target = e; }
+        }
+        if (target) {
+          const desired = Math.atan2(target.y - this.y, target.x - this.x);
+          const spd = 460;
+          this.vx += (Math.cos(desired) * spd - this.vx) * Math.min(1, dt * 8);
+          this.vy += (Math.sin(desired) * spd - this.vy) * Math.min(1, dt * 8);
+        }
+      }
+      this.x += this.vx * dt;
+      this.y += this.vy * dt;
+      if (this.y < -40 || this.y > game.h + 40 || this.x < -40 || this.x > game.w + 40) {
+        this.dead = true;
+      }
+    }
+    draw(ctx) {
+      ctx.save();
+      ctx.shadowBlur = 10;
+      ctx.shadowColor = this.color;
+      ctx.fillStyle = this.color;
+      if (this.kind === 'laser') {
+        ctx.fillRect(this.x - 2.5, this.y - 14, 5, 28);
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(this.x - 1, this.y - 12, 2, 24);
+      } else {
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#fff';
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, this.radius * 0.45, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  /* =========================================================
+     PLAYER
+  ========================================================= */
+  class Player {
+    constructor(w, h, storage) {
+      const d = storage.data;
+      const ship = SHIP_DEFS.find(s => s.id === d.selectedShip) || SHIP_DEFS[0];
+      this.ship = ship;
+      this.color = ship.color;
+      this.x = w / 2;
+      this.y = h - 90;
+      this.radius = 15;
+      this.speed = 310 * ship.speed * (1 + (d.upgrades.speed || 0) * 0.08);
+      this.fireRate = 0.22 / ship.fire;
+      this.fireTimer = 0;
+      this.dmg = Math.round(18 * (1 + (d.upgrades.firepower || 0) * 0.15));
+      this.maxHp = 100;
+      this.hp = 100;
+      this.maxShield = ship.shield + (d.upgrades.shieldCap || 0) * 25;
+      this.shield = this.maxShield;
+      this.lives = 3;
+      this.bombs = 2 + (d.upgrades.bombs || 0);
+      this.magnetRadius = 90 + (d.upgrades.magnet || 0) * 45;
+      this.weapon = 'single';
+      this.weaponTimer = 0;
+      this.rapidTimer = 0;
+      this.speedTimer = 0;
+      this.invulnTimer = 1.2;
+      this.drones = [];
+      const startDrones = Math.min(2, d.upgrades.drone || 0);
+      for (let i = 0; i < startDrones; i++) this.addDrone();
+    }
+    addDrone() {
+      if (this.drones.length >= 2) return;
+      this.drones.push({ side: this.drones.length === 0 ? -1 : 1, timer: 0.2 });
+    }
+    update(dt, w, h, keys, pointerActive, px, py, game) {
+      if (this.invulnTimer > 0) this.invulnTimer -= dt;
+      if (this.weaponTimer > 0) {
+        this.weaponTimer -= dt;
+        if (this.weaponTimer <= 0) this.weapon = 'single';
+      }
+      if (this.rapidTimer > 0) this.rapidTimer -= dt;
+      if (this.speedTimer > 0) this.speedTimer -= dt;
+
+      const curSpeed = this.speed * (this.speedTimer > 0 ? 1.28 : 1);
+      if (pointerActive) {
+        this.x += (px - this.x) * Math.min(1, dt * 16);
+        this.y += (py - this.y) * Math.min(1, dt * 16);
+      } else {
+        let dx = 0, dy = 0;
+        if (keys['ArrowLeft'] || keys['KeyA']) dx -= 1;
+        if (keys['ArrowRight'] || keys['KeyD']) dx += 1;
+        if (keys['ArrowUp'] || keys['KeyW']) dy -= 1;
+        if (keys['ArrowDown'] || keys['KeyS']) dy += 1;
+        if (dx && dy) { dx *= 0.7071; dy *= 0.7071; }
+        this.x += dx * curSpeed * dt;
+        this.y += dy * curSpeed * dt;
+      }
+      this.x = Math.max(22, Math.min(w - 22, this.x));
+      this.y = Math.max(40, Math.min(h - 36, this.y));
+
+      this.fireTimer -= dt;
+      const rate = this.fireRate * (this.rapidTimer > 0 ? 0.62 : 1);
+      if (this.fireTimer <= 0) {
+        this.fireTimer = rate;
+        this.fire(game);
+      }
+      for (const dr of this.drones) {
+        dr.timer -= dt;
+        if (dr.timer <= 0) {
+          dr.timer = 0.42;
+          game.playerBullets.push(new Bullet(this.x + dr.side * 34, this.y - 6, 0, -560, this.dmg * 0.65, '#34d399', 'player', 'bolt'));
+        }
+      }
+    }
+    fire(game) {
+      const b = game.playerBullets;
+      const d = this.dmg;
+      if (this.weapon === 'single') {
+        b.push(new Bullet(this.x, this.y - 20, 0, -640, d, '#38bdf8', 'player', 'bolt'));
+        game.audio.shoot('single');
+      } else if (this.weapon === 'double') {
+        b.push(new Bullet(this.x - 10, this.y - 16, 0, -640, d * 0.9, '#38bdf8', 'player', 'bolt'));
+        b.push(new Bullet(this.x + 10, this.y - 16, 0, -640, d * 0.9, '#38bdf8', 'player', 'bolt'));
+        game.audio.shoot('single');
+      } else if (this.weapon === 'triple') {
+        b.push(new Bullet(this.x, this.y - 20, 0, -660, d * 0.85, '#7dd3fc', 'player', 'bolt'));
+        b.push(new Bullet(this.x - 12, this.y - 14, -120, -630, d * 0.85, '#7dd3fc', 'player', 'bolt'));
+        b.push(new Bullet(this.x + 12, this.y - 14, 120, -630, d * 0.85, '#7dd3fc', 'player', 'bolt'));
+        game.audio.shoot('single');
+      } else if (this.weapon === 'laser') {
+        b.push(new Bullet(this.x, this.y - 24, 0, -820, d * 1.45, '#f472b6', 'player', 'laser'));
+        game.audio.shoot('laser');
+      } else if (this.weapon === 'missile') {
+        b.push(new Bullet(this.x - 10, this.y - 14, -60, -320, d * 1.25, '#fb923c', 'player', 'missile'));
+        b.push(new Bullet(this.x + 10, this.y - 14, 60, -320, d * 1.25, '#fb923c', 'player', 'missile'));
+        game.audio.shoot('single');
+      } else if (this.weapon === 'lightning') {
+        b.push(new Bullet(this.x, this.y - 20, 0, -700, d * 1.2, '#a78bfa', 'player', 'laser'));
+        b.push(new Bullet(this.x - 16, this.y - 12, -160, -600, d * 0.7, '#c4b5fd', 'player', 'bolt'));
+        b.push(new Bullet(this.x + 16, this.y - 12, 160, -600, d * 0.7, '#c4b5fd', 'player', 'bolt'));
+        game.audio.shoot('laser');
+      }
+    }
+    takeDamage(dmg, game) {
+      if (this.invulnTimer > 0) return;
+      this.invulnTimer = 0.75;
+      game.shake = 10;
+      if (this.shield > 0) {
+        const absorbed = Math.min(this.shield, dmg);
+        this.shield -= absorbed;
+        dmg -= absorbed;
+      }
+      if (dmg > 0) {
+        this.hp -= dmg;
+      }
+      if (this.hp <= 0) {
+        this.lives--;
+        game.spawnExplosion(this.x, this.y, this.color, 26);
+        game.audio.explosion(true);
+        if (this.lives <= 0) {
+          this.hp = 0;
+          game.triggerGameOver();
+        } else {
+          this.hp = this.maxHp;
+          this.shield = this.maxShield;
+          this.invulnTimer = 2.0;
+          game.toast(`SHIP LOST! ${this.lives} LEFT`);
+        }
+      }
+    }
+    draw(ctx, time) {
+      ctx.save();
+      if (this.invulnTimer > 0 && Math.floor(time * 16) % 2 === 0) ctx.globalAlpha = 0.45;
+      ctx.translate(this.x, this.y);
+
+      // Thruster flame
+      const flame = 12 + Math.sin(time * 36) * 5;
+      ctx.fillStyle = '#38bdf8';
+      ctx.beginPath();
+      ctx.moveTo(-6, 16); ctx.lineTo(0, 16 + flame); ctx.lineTo(6, 16);
+      ctx.closePath();
+      ctx.fill();
+
+      // Hull
+      const g = ctx.createLinearGradient(-16, -20, 16, 20);
+      g.addColorStop(0, '#ffffff');
+      g.addColorStop(0.4, this.color);
+      g.addColorStop(1, '#1e293b');
+      ctx.fillStyle = g;
+      ctx.shadowBlur = 16;
+      ctx.shadowColor = this.color;
+      ctx.beginPath();
+      ctx.moveTo(0, -22);
+      ctx.lineTo(19, 14);
+      ctx.lineTo(7, 10);
+      ctx.lineTo(0, 18);
+      ctx.lineTo(-7, 10);
+      ctx.lineTo(-19, 14);
+      ctx.closePath();
+      ctx.fill();
+
+      // Cockpit
+      ctx.fillStyle = '#e0f2fe';
+      ctx.beginPath();
+      ctx.ellipse(0, -4, 4, 7, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Shield ring
+      if (this.shield > 0) {
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(0, 0, 26, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // Drones
+      for (const dr of this.drones) {
+        ctx.fillStyle = '#34d399';
+        ctx.beginPath();
+        ctx.arc(dr.side * 34, -2 + Math.sin(time * 6) * 4, 6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  /* =========================================================
+     ENEMY
+  ========================================================= */
+  class Enemy {
+    constructor(type, targetX, targetY, startX, startY, diff = 1) {
+      this.type = type;
+      this.x = startX; this.y = startY;
+      this.targetX = targetX; this.targetY = targetY;
+      this.entering = true;
+      this.dead = false;
+      this.radius = type === 'commander' ? 18 : type === 'shield' ? 17 : 14;
+      this.maxHp = Math.round(({ scout: 20, fighter: 30, bomber: 45, shield: 70, kamikaze: 22, stealth: 32, commander: 85 }[type] || 24) * diff);
+      this.hp = this.maxHp;
+      this.points = ({ scout: 100, fighter: 150, bomber: 200, shield: 250, kamikaze: 180, stealth: 220, commander: 400 }[type] || 100);
+      this.color = ({ scout: '#38bdf8', fighter: '#f43f5e', bomber: '#f97316', shield: '#22d3ee', kamikaze: '#fb7185', stealth: '#a78bfa', commander: '#fbbf24' }[type] || '#38bdf8');
+      this.fireTimer = 1.2 + Math.random() * 2.2;
+      this.phaseOffset = Math.random() * Math.PI * 2;
+      this.diving = false;
+    }
+    update(dt, time, player, game) {
+      if (this.entering) {
+        this.x += (this.targetX - this.x) * Math.min(1, dt * 4.5);
+        this.y += (this.targetY - this.y) * Math.min(1, dt * 4.5);
+        if (Math.hypot(this.targetX - this.x, this.targetY - this.y) < 4) this.entering = false;
+        return;
+      }
+      if (this.type === 'kamikaze' && player) {
+        const a = Math.atan2(player.y - this.y, player.x - this.x);
+        this.x += Math.cos(a) * 145 * dt;
+        this.y += Math.sin(a) * 145 * dt;
+        if (this.y > game.h + 40) this.dead = true;
+        return;
+      }
+      this.x = this.targetX + Math.sin(time * 2 + this.phaseOffset) * 18;
+      this.y = this.targetY + Math.cos(time * 1.5 + this.phaseOffset) * 6;
+
+      this.fireTimer -= dt;
+      if (this.fireTimer <= 0 && (this.type === 'fighter' || this.type === 'bomber' || this.type === 'commander' || Math.random() < 0.35)) {
+        this.fireTimer = this.type === 'commander' ? 1.8 : 2.6 + Math.random() * 1.6;
+        game.enemyBullets.push(new Bullet(this.x, this.y + 14, 0, this.type === 'bomber' ? 210 : 250, 18, this.color, 'enemy', this.type === 'bomber' ? 'fireball' : 'bolt'));
+      }
+    }
+    hit(dmg, game) {
+      this.hp -= dmg;
+      if (this.hp <= 0 && !this.dead) {
+        this.dead = true;
+        game.onEnemyKilled(this);
+      }
+    }
+    draw(ctx) {
+      ctx.save();
+      ctx.translate(this.x, this.y);
+      ctx.shadowBlur = 12;
+      ctx.shadowColor = this.color;
+      ctx.fillStyle = this.color;
+      ctx.beginPath();
+      ctx.moveTo(0, this.radius);
+      ctx.lineTo(this.radius, -this.radius * 0.6);
+      ctx.lineTo(0, -this.radius);
+      ctx.lineTo(-this.radius, -this.radius * 0.6);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#0f172a';
+      ctx.beginPath();
+      ctx.arc(0, 0, this.radius * 0.35, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  /* =========================================================
      COSMIC DRAGON BOSS (Unique Dragon Per Stage 1-8)
   ========================================================= */
   const DRAGON_THEMES = [
@@ -1212,7 +1746,7 @@
     constructor() {
       this.canvas = document.getElementById('gameCanvas');
       this.ctx = this.canvas.getContext('2d');
-      this.storage = new StorageManager();
+      this.storage = new GameStorage();
       this.audio = new AudioEngine(this.storage);
       this.w = 400; this.h = 700;
       this.starfield = new Starfield(this.w, this.h);
